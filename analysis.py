@@ -15,11 +15,6 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-try:
-    import pandas_ta as ta
-except ImportError:
-    ta = None
-
 
 @dataclass
 class SignalResult:
