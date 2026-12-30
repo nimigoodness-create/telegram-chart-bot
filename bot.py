@@ -9,17 +9,19 @@ import os
 from io import BytesIO
 
 from dotenv import load_dotenv
-from telegram import Update, InputFile
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMediaPhoto, Update
 from telegram.constants import ParseMode, ChatAction
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
     ContextTypes,
     filters,
 )
 
-from analysis import analyze, SignalResult
+from analysis import DEFAULT_TIMEFRAME, TIMEFRAMES, SignalResult, analyze
 
 load_dotenv()
 
@@ -33,9 +35,6 @@ logger = logging.getLogger(__name__)
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
-DEFAULT_PERIOD = "3mo"
-DEFAULT_INTERVAL = "1d"
-
 HELP_TEXT = """
 📈 *Market Chart Analyzer Bot*
 
@@ -44,21 +43,24 @@ I analyze stocks, crypto, forex and indices using technical indicators (RSI, MAC
 *Commands:*
 /start — Welcome message
 /help — Show this help
-/analyze <symbol> — Full analysis + chart
-/signal <symbol> — Quick signal only
-/chart <symbol> — Chart with indicators
+/analyze <symbol> [timeframe] — Full analysis + chart
+/signal <symbol> [timeframe] — Quick signal only
+/chart <symbol> [timeframe] — Chart with indicators
+
+*Timeframes:* M1, M5, M15, M30, H1, H4, D1 (default), W1, MN
+You can also tap the buttons under a chart to switch.
 
 *Examples:*
 `/analyze AAPL`
-`/analyze BTC-USD`
-`/analyze ETH-USD`
+`/analyze BTC-USD H1`
+`/analyze ETH-USD M15`
 `/analyze TSLA`
 `/analyze EURUSD=X`
 `/analyze ^GSPC`  (S&P 500)
 
 *Tips:*
 • Use Yahoo Finance symbols (BTC-USD, AAPL, etc.)
-• You can also just send a symbol as a message, e.g. `AAPL` or `btc-usd`
+• You can also just send a symbol as a message, e.g. `AAPL` or `btc-usd h4`
 • Signals are educational only — not financial advice
 """
 
@@ -76,109 +78,146 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(HELP_TEXT, parse_mode=ParseMode.MARKDOWN)
 
 
+def parse_request(words: list[str]) -> tuple[str, str] | None:
+    """Turn ["aapl"] or ["aapl", "h1"] into (symbol, timeframe)."""
+    if len(words) == 1:
+        return words[0].upper(), DEFAULT_TIMEFRAME
+    if len(words) == 2 and words[1].upper() in TIMEFRAMES:
+        return words[0].upper(), words[1].upper()
+    return None
+
+
+def timeframe_keyboard(symbol: str, current: str, quick: bool) -> InlineKeyboardMarkup:
+    kind = "s" if quick else "c"
+    buttons = [
+        InlineKeyboardButton(
+            f"• {tf} •" if tf == current else tf,
+            callback_data=f"{kind}|{tf}|{symbol}",
+        )
+        for tf in TIMEFRAMES
+    ]
+    return InlineKeyboardMarkup([buttons[:5], buttons[5:]])
+
+
+def format_result(result: SignalResult, quick: bool) -> str:
+    emoji = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "NEUTRAL": "⚪"}.get(result.signal, "⚪")
+    header = f"{emoji} *{result.symbol}*  `${result.price:,.4f}` ({result.change_pct:+.2f}%)\n"
+
+    if quick:
+        return (
+            header
+            + f"Signal: *{result.signal}* · Confidence: *{result.confidence:.0f}%*\n"
+            f"_Timeframe: {result.timeframe}_"
+        )
+
+    reasons = "\n".join(f"• {r}" for r in result.details.get("reasons", []))
+    return (
+        header
+        + f"*Signal: {result.signal}*  (confidence {result.confidence:.0f}%)\n"
+        f"_Timeframe: {result.timeframe}_\n\n"
+        f"*Key factors:*\n{reasons}\n\n"
+        f"RSI: `{result.details.get('rsi')}`  |  "
+        f"MACD: `{result.details.get('macd')}`\n"
+        f"SMA20: `{result.details.get('sma20')}`  |  "
+        f"SMA50: `{result.details.get('sma50')}`\n\n"
+        f"_⚠️ Educational only — not financial advice._"
+    )
+
+
 async def _run_analysis(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     symbol: str,
-    with_chart: bool = True,
+    timeframe: str,
     quick: bool = False,
 ) -> None:
+    """Reply with an analysis, or update the message in place after a button tap."""
+    query = update.callback_query
+    message = update.effective_message
     chat_id = update.effective_chat.id
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
     try:
-        result: SignalResult = analyze(
-            symbol,
-            period=DEFAULT_PERIOD,
-            interval=DEFAULT_INTERVAL,
-            include_chart=with_chart,
-        )
+        result = analyze(symbol, timeframe, include_chart=not quick)
     except ValueError as e:
-        await update.message.reply_text(f"❌ {e}")
+        await message.reply_text(f"❌ {e}")
         return
     except Exception as e:
-        logger.exception("Analysis failed for %s", symbol)
-        await update.message.reply_text(
+        logger.exception("Analysis failed for %s %s", symbol, timeframe)
+        await message.reply_text(
             f"❌ Analysis failed for `{symbol}`.\nError: `{type(e).__name__}: {e}`\n\n"
             "Make sure the symbol is valid on Yahoo Finance (e.g. AAPL, BTC-USD, EURUSD=X).",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
 
-    emoji = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "NEUTRAL": "⚪"}.get(result.signal, "⚪")
-
-    if quick:
-        text = (
-            f"{emoji} *{result.symbol}*  `${result.price:,.4f}` ({result.change_pct:+.2f}%)\n"
-            f"Signal: *{result.signal}* · Confidence: *{result.confidence:.0f}%*\n"
-            f"_Timeframe: {result.timeframe}_"
-        )
-    else:
-        reasons = "\n".join(f"• {r}" for r in result.details.get("reasons", []))
-        text = (
-            f"{emoji} *{result.symbol}*  `${result.price:,.4f}` ({result.change_pct:+.2f}%)\n"
-            f"*Signal: {result.signal}*  (confidence {result.confidence:.0f}%)\n"
-            f"_Timeframe: {result.timeframe}_\n\n"
-            f"*Key factors:*\n{reasons}\n\n"
-            f"RSI: `{result.details.get('rsi')}`  |  "
-            f"MACD: `{result.details.get('macd')}`\n"
-            f"SMA20: `{result.details.get('sma20')}`  |  "
-            f"SMA50: `{result.details.get('sma50')}`\n\n"
-            f"_⚠️ Educational only — not financial advice._"
-        )
-
-    if with_chart and result.chart_bytes:
-        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+    text = format_result(result, quick)
+    keyboard = timeframe_keyboard(result.symbol, timeframe, quick)
+    options = {"parse_mode": ParseMode.MARKDOWN, "reply_markup": keyboard}
+    photo = None
+    if result.chart_bytes:
         photo = InputFile(BytesIO(result.chart_bytes), filename=f"{result.symbol}_chart.png")
-        await update.message.reply_photo(photo=photo, caption=text, parse_mode=ParseMode.MARKDOWN)
-    else:
-        await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
+
+    try:
+        if query and photo and message.photo:
+            media = InputMediaPhoto(photo, caption=text, parse_mode=ParseMode.MARKDOWN)
+            await query.edit_message_media(media=media, reply_markup=keyboard)
+        elif query and not photo and message.text:
+            await query.edit_message_text(text, **options)
+        elif photo:
+            await message.reply_photo(photo=photo, caption=text, **options)
+        else:
+            await message.reply_text(text, **options)
+    except BadRequest as e:
+        # Tapping the timeframe already shown changes nothing.
+        if "not modified" not in str(e).lower():
+            raise
+
+
+async def _command(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str, quick: bool) -> None:
+    request = parse_request(context.args or [])
+    if not request:
+        await update.message.reply_text(
+            f"Usage: `/{name} SYMBOL [TIMEFRAME]`\nExample: `/{name} BTC-USD H1`\n"
+            f"Timeframes: {', '.join(TIMEFRAMES)}",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+    await _run_analysis(update, context, *request, quick=quick)
 
 
 async def analyze_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    symbol = " ".join(context.args).strip() if context.args else None
-    if not symbol:
-        await update.message.reply_text(
-            "Usage: `/analyze SYMBOL`\nExample: `/analyze BTC-USD`",
-            parse_mode=ParseMode.MARKDOWN,
-        )
-        return
-    await _run_analysis(update, context, symbol, with_chart=True, quick=False)
+    await _command(update, context, "analyze", quick=False)
 
 
 async def signal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    symbol = " ".join(context.args).strip() if context.args else None
-    if not symbol:
-        await update.message.reply_text(
-            "Usage: `/signal SYMBOL`\nExample: `/signal AAPL`",
-            parse_mode=ParseMode.MARKDOWN,
-        )
-        return
-    await _run_analysis(update, context, symbol, with_chart=False, quick=True)
+    await _command(update, context, "signal", quick=True)
 
 
 async def chart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    symbol = " ".join(context.args).strip() if context.args else None
-    if not symbol:
-        await update.message.reply_text(
-            "Usage: `/chart SYMBOL`\nExample: `/chart TSLA`",
-            parse_mode=ParseMode.MARKDOWN,
-        )
-        return
-    await _run_analysis(update, context, symbol, with_chart=True, quick=False)
+    await _command(update, context, "chart", quick=False)
+
+
+async def timeframe_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    kind, timeframe, symbol = query.data.split("|", 2)
+    if timeframe in TIMEFRAMES:
+        await _run_analysis(update, context, symbol, timeframe, quick=kind == "s")
 
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.message.text or "").strip()
     if not text or text.startswith("/"):
         return
-    if len(text) > 20 or " " in text:
+    request = parse_request(text.split())
+    if not request or len(request[0]) > 20:
         await update.message.reply_text(
-            "Send a single ticker symbol (e.g. `AAPL`, `BTC-USD`) or use /help.",
+            "Send a ticker symbol, with an optional timeframe (e.g. `AAPL`, `BTC-USD H1`), or use /help.",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
-    await _run_analysis(update, context, text, with_chart=True, quick=False)
+    await _run_analysis(update, context, *request)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -203,6 +242,7 @@ def main() -> None:
     app.add_handler(CommandHandler("analyze", analyze_cmd))
     app.add_handler(CommandHandler("signal", signal_cmd))
     app.add_handler(CommandHandler("chart", chart_cmd))
+    app.add_handler(CallbackQueryHandler(timeframe_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_error_handler(error_handler)
 
