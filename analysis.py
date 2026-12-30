@@ -5,6 +5,7 @@ Market chart analysis and signal generation.
 from __future__ import annotations
 
 import io
+import logging
 from dataclasses import dataclass
 from typing import Optional
 
@@ -14,6 +15,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -29,13 +32,35 @@ class SignalResult:
     chart_bytes: Optional[bytes] = None
 
 
-def fetch_data(symbol: str, period: str = "3mo", interval: str = "1d") -> pd.DataFrame:
+# MT5 timeframe name -> (history to download, Yahoo interval).
+# Yahoo has no 4-hour candles that fit MT5, so H4 is built from 1-hour ones.
+TIMEFRAMES = {
+    "M1": ("5d", "1m"),
+    "M5": ("1mo", "5m"),
+    "M15": ("1mo", "15m"),
+    "M30": ("1mo", "30m"),
+    "H1": ("3mo", "1h"),
+    "H4": ("1y", "1h"),
+    "D1": ("1y", "1d"),
+    "W1": ("5y", "1wk"),
+    "MN": ("10y", "1mo"),
+}
+DEFAULT_TIMEFRAME = "D1"
+
+
+def to_h4(df: pd.DataFrame) -> pd.DataFrame:
+    how = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    return df.resample("4h").agg(how).dropna()
+
+
+def fetch_data(symbol: str, timeframe: str = DEFAULT_TIMEFRAME) -> pd.DataFrame:
+    period, interval = TIMEFRAMES[timeframe]
     ticker = yf.Ticker(symbol)
     df = ticker.history(period=period, interval=interval, auto_adjust=True)
     if df.empty:
         raise ValueError(f"No data found for {symbol}. Check the symbol (e.g. AAPL, BTC-USD, EURUSD=X).")
     df = df.dropna()
-    return df
+    return to_h4(df) if timeframe == "H4" else df
 
 
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -180,60 +205,90 @@ def generate_signal(df: pd.DataFrame) -> tuple[str, float, dict]:
     return signal, confidence, details
 
 
-def plot_chart(df: pd.DataFrame, symbol: str, signal: str) -> bytes:
-    df = df.tail(90).copy()
+BG = "#000000"
+FG = "#d0d0d0"
+GRID = "#3a4652"
+UP = "#00c853"
+DOWN = "#ff3d3d"
 
-    fig, axes = plt.subplots(3, 1, figsize=(12, 9), gridspec_kw={"height_ratios": [3, 1, 1]}, sharex=True)
-    fig.suptitle(f"{symbol} — Signal: {signal}", fontsize=14, fontweight="bold")
 
+def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str) -> bytes:
+    """Draw an MT5-style candlestick chart with RSI and MACD panes."""
+    df = df.tail(100)
+    # Plot by bar number so nights and weekends leave no gaps, as in MT5.
+    x = np.arange(len(df))
+    colors = np.where(df["Close"] >= df["Open"], UP, DOWN)
+
+    fig, axes = plt.subplots(
+        3, 1, figsize=(10, 9), sharex=True, facecolor=BG,
+        gridspec_kw={"height_ratios": [3.4, 1, 1], "hspace": 0.04},
+    )
     ax1, ax2, ax3 = axes
+    for ax in axes:
+        ax.set_facecolor(BG)
+        ax.grid(True, color=GRID, linestyle=":", linewidth=0.8)
+        ax.tick_params(colors=FG, labelsize=9, length=0)
+        ax.yaxis.tick_right()
+        for spine in ax.spines.values():
+            spine.set_color(GRID)
 
-    ax1.plot(df.index, df["Close"], label="Close", color="#1f77b4", linewidth=1.5)
-    if "SMA_20" in df.columns:
-        ax1.plot(df.index, df["SMA_20"], label="SMA 20", color="orange", alpha=0.8, linewidth=1)
-    if "SMA_50" in df.columns:
-        ax1.plot(df.index, df["SMA_50"], label="SMA 50", color="purple", alpha=0.8, linewidth=1)
-    if "BB_Upper" in df.columns:
-        ax1.fill_between(df.index, df["BB_Lower"], df["BB_Upper"], color="gray", alpha=0.15, label="Bollinger")
-        ax1.plot(df.index, df["BB_Upper"], color="gray", alpha=0.4, linewidth=0.8)
-        ax1.plot(df.index, df["BB_Lower"], color="gray", alpha=0.4, linewidth=0.8)
-    ax1.set_ylabel("Price")
-    ax1.legend(loc="upper left", fontsize=8)
-    ax1.grid(True, alpha=0.3)
+    ax1.set_title(f"{symbol}, {timeframe}   {signal}", loc="left", color=FG, fontsize=13, fontweight="bold")
+    ax1.vlines(x, df["Low"], df["High"], colors=colors, linewidth=1)
+    # A doji has no body height; give it a sliver so it still shows.
+    min_body = (df["High"].max() - df["Low"].min()) * 0.003
+    body = (df["Close"] - df["Open"]).abs().clip(lower=min_body)
+    ax1.bar(x, body, bottom=df[["Open", "Close"]].min(axis=1), color=colors, width=0.65)
+    ax1.plot(x, df["SMA_20"], label="SMA 20", color="#ffb300", linewidth=1)
+    ax1.plot(x, df["SMA_50"], label="SMA 50", color="#29b6f6", linewidth=1)
+    ax1.plot(x, df["BB_Upper"], label="Bollinger", color="#78909c", linewidth=0.8)
+    ax1.plot(x, df["BB_Lower"], color="#78909c", linewidth=0.8)
+    ax1.legend(loc="upper left", fontsize=8, facecolor=BG, edgecolor=GRID, labelcolor=FG)
 
-    ax2.plot(df.index, df["RSI"], color="#2ca02c", linewidth=1.2)
-    ax2.axhline(70, color="red", linestyle="--", alpha=0.6, linewidth=0.8)
-    ax2.axhline(30, color="green", linestyle="--", alpha=0.6, linewidth=0.8)
-    ax2.axhline(50, color="gray", linestyle=":", alpha=0.4)
-    ax2.set_ylabel("RSI")
+    # Current price line and tag on the right-hand scale.
+    price = float(df["Close"].iloc[-1])
+    ax1.axhline(price, color="#9e9e9e", linewidth=0.7, zorder=0.8)
+    ax1.annotate(
+        f"{price:,.5f}" if price < 10 else f"{price:,.2f}",
+        xy=(1, price), xycoords=("axes fraction", "data"), xytext=(3, 0),
+        textcoords="offset points", va="center", fontsize=9, color=BG,
+        bbox={"boxstyle": "square,pad=0.2", "fc": colors[-1], "ec": "none"},
+    )
+
+    ax2.plot(x, df["RSI"], color="#29b6f6", linewidth=1)
+    for level in (30, 70):
+        ax2.axhline(level, color="#78909c", linestyle="--", linewidth=0.8)
     ax2.set_ylim(0, 100)
-    ax2.grid(True, alpha=0.3)
+    ax2.set_yticks([30, 70])
+    ax2.text(0.008, 0.82, "RSI(14)", transform=ax2.transAxes, color=FG, fontsize=8)
 
-    ax3.plot(df.index, df["MACD"], label="MACD", color="#1f77b4", linewidth=1)
-    ax3.plot(df.index, df["MACD_Signal"], label="Signal", color="orange", linewidth=1)
-    colors = ["#2ca02c" if v >= 0 else "#d62728" for v in df["MACD_Hist"].fillna(0)]
-    ax3.bar(df.index, df["MACD_Hist"], color=colors, alpha=0.6, width=0.8)
-    ax3.axhline(0, color="black", linewidth=0.5)
-    ax3.set_ylabel("MACD")
-    ax3.legend(loc="upper left", fontsize=8)
-    ax3.grid(True, alpha=0.3)
+    ax3.bar(x, df["MACD_Hist"].fillna(0), color="#b0bec5", width=0.5)
+    ax3.plot(x, df["MACD"], color="#29b6f6", linewidth=1)
+    ax3.plot(x, df["MACD_Signal"], color=DOWN, linestyle="--", linewidth=1)
+    ax3.text(0.008, 0.82, "MACD(12,26,9)", transform=ax3.transAxes, color=FG, fontsize=8)
 
-    plt.tight_layout()
+    if timeframe in ("D1", "W1"):
+        fmt = "%d %b %y"
+    elif timeframe == "MN":
+        fmt = "%b %Y"
+    else:
+        fmt = "%d %b %H:%M"
+    ticks = np.linspace(0, len(df) - 1, min(6, len(df))).astype(int)
+    ax3.set_xticks(ticks, [df.index[i].strftime(fmt) for i in ticks])
+    ax3.set_xlim(-1, len(df) + 1)
+
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=120, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=120, bbox_inches="tight", facecolor=BG)
     plt.close(fig)
-    buf.seek(0)
-    return buf.read()
+    return buf.getvalue()
 
 
 def analyze(
     symbol: str,
-    period: str = "3mo",
-    interval: str = "1d",
+    timeframe: str = DEFAULT_TIMEFRAME,
     include_chart: bool = True,
 ) -> SignalResult:
     symbol = symbol.upper().strip()
-    df = fetch_data(symbol, period=period, interval=interval)
+    df = fetch_data(symbol, timeframe)
     df = add_indicators(df)
 
     signal, confidence, details = generate_signal(df)
@@ -253,13 +308,14 @@ def analyze(
     chart_bytes = None
     if include_chart:
         try:
-            chart_bytes = plot_chart(df, symbol, signal)
+            chart_bytes = plot_chart(df, symbol, signal, timeframe)
         except Exception:
+            logger.exception("Chart failed for %s %s", symbol, timeframe)
             chart_bytes = None
 
     return SignalResult(
         symbol=symbol,
-        timeframe=f"{period}/{interval}",
+        timeframe=timeframe,
         signal=signal,
         confidence=confidence,
         price=price,
