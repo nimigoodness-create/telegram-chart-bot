@@ -5,7 +5,11 @@ Candle Range Theory (CRT) signals and MT5-style charts.
 from __future__ import annotations
 
 import io
+import json
 import logging
+import os
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
@@ -58,14 +62,64 @@ def to_h4(df: pd.DataFrame) -> pd.DataFrame:
     return df.resample("4h").agg(how).dropna()
 
 
+TWELVE_DATA_INTERVALS = {
+    "M1": "1min", "M5": "5min", "M15": "15min", "M30": "30min", "H1": "1h",
+    "H4": "4h", "D1": "1day", "W1": "1week", "MN": "1month",
+}
+
+
+def spot_pair(symbol: str) -> Optional[str]:
+    """XAUUSD -> XAU/USD for metals and forex, None for everything else."""
+    base, quote = symbol[:-3], symbol[-3:]
+    if symbol in METALS or (base in CURRENCIES and quote in CURRENCIES):
+        return f"{base}/{quote}"
+    return None
+
+
+def fetch_spot(pair: str, timeframe: str, api_key: str) -> pd.DataFrame:
+    """Live spot candles from Twelve Data, including the one still forming."""
+    params = urllib.parse.urlencode({
+        "symbol": pair, "interval": TWELVE_DATA_INTERVALS[timeframe],
+        "outputsize": 200, "order": "asc", "timezone": "UTC",
+    })
+    request = urllib.request.Request(
+        f"https://api.twelvedata.com/time_series?{params}",
+        headers={"Authorization": f"apikey {api_key}"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        payload = json.load(response)
+    # Errors such as a rate limit come back as JSON with no candles.
+    if not payload.get("values"):
+        raise ValueError(payload.get("message", "no candles returned"))
+    df = pd.DataFrame(payload["values"])
+    df.index = pd.DatetimeIndex(pd.to_datetime(df["datetime"])).tz_localize("UTC")
+    df = df.rename(columns=str.title)
+    return df[["Open", "High", "Low", "Close"]].astype(float)
+
+
 def fetch_data(symbol: str, timeframe: str = DEFAULT_TIMEFRAME) -> pd.DataFrame:
+    """Download candles now; nothing is cached between requests."""
+    pair = spot_pair(symbol)
+    api_key = os.getenv("TWELVE_DATA_API_KEY")
+    if pair and api_key:
+        try:
+            df = fetch_spot(pair, timeframe, api_key)
+            df.attrs["source"] = "live spot"
+            return df
+        except Exception as e:
+            logger.warning("Spot feed failed for %s %s, using Yahoo: %s", symbol, timeframe, e)
     period, interval = TIMEFRAMES[timeframe]
     ticker = yf.Ticker(yahoo_symbol(symbol))
     df = ticker.history(period=period, interval=interval, auto_adjust=True)
     if df.empty:
         raise ValueError(f"No data found for {symbol}. Check the symbol (e.g. AAPL, BTC-USD, EURUSD=X).")
     df = df.dropna()
-    return to_h4(df) if timeframe == "H4" else df
+    df = to_h4(df) if timeframe == "H4" else df
+    if symbol in METALS:
+        df.attrs["source"] = "delayed futures, may not match your chart"
+    else:
+        df.attrs["source"] = "Yahoo, may be delayed"
+    return df
 
 
 @dataclass
@@ -76,6 +130,7 @@ class SignalResult:
     price: float
     change_pct: float
     details: dict
+    as_of: str
     chart_bytes: Optional[bytes] = None
 
 
@@ -239,6 +294,10 @@ def analyze(
             "range_low": float(last["Low"]),
         }
 
+    # Start time of the newest candle, so old data is visible in the reply.
+    fmt = "%d %b %Y" if timeframe in ("D1", "W1", "MN") else "%d %b %H:%M %Z"
+    as_of = f"{df.index[-1].strftime(fmt)} candle · {df.attrs['source']}"
+
     price = float(df["Close"].iloc[-1])
     prev_close = float(df["Close"].iloc[-2])
 
@@ -256,5 +315,6 @@ def analyze(
         price=price,
         change_pct=(price - prev_close) / prev_close * 100,
         details=details,
+        as_of=as_of,
         chart_bytes=chart_bytes,
     )
