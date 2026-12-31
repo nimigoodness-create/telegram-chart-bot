@@ -5,7 +5,9 @@ Telegram bot for market chart analysis and trading signals.
 from __future__ import annotations
 
 import logging
+import math
 import os
+from datetime import datetime, timezone
 from io import BytesIO
 
 from dotenv import load_dotenv
@@ -59,6 +61,10 @@ You can also tap the buttons under a chart to switch.
 `/analyze EURUSD`
 `/analyze ^GSPC`  (S&P 500)
 
+*Match your MT5 chart:*
+Add the price you see right now, e.g. `XAUUSD M15 3524.10`
+All levels shift to fit it, and the buttons keep it. Send it again to update, or `XAUUSD reset` to stop.
+
 *Tips:*
 • Every request downloads new data; tap 🔄 Refresh to update a reply
 • Gold is `XAUUSD`; prices can differ a little from your broker
@@ -80,13 +86,31 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(HELP_TEXT, parse_mode=ParseMode.MARKDOWN)
 
 
-def parse_request(words: list[str]) -> tuple[str, str] | None:
-    """Turn ["aapl"] or ["aapl", "h1"] into (symbol, timeframe)."""
-    if len(words) == 1:
-        return words[0].upper(), DEFAULT_TIMEFRAME
-    if len(words) == 2 and words[1].upper() in TIMEFRAMES:
-        return words[0].upper(), words[1].upper()
-    return None
+def parse_request(words: list[str]) -> tuple[str, str, float | str | None] | None:
+    """Turn ["xauusd", "m15", "3524.10"] into (symbol, timeframe, price).
+
+    The timeframe and price are optional. "reset" in place of a price forgets
+    the saved one.
+    """
+    if not words:
+        return None
+    symbol, rest = words[0].upper().lstrip("$"), words[1:]
+    timeframe = DEFAULT_TIMEFRAME
+    if rest and rest[0].upper() in TIMEFRAMES:
+        timeframe = rest.pop(0).upper()
+    if not rest:
+        return symbol, timeframe, None
+    if len(rest) > 1:
+        return None
+    if rest[0].lower() == "reset":
+        return symbol, timeframe, "reset"
+    try:
+        price = float(rest[0].replace(",", ""))
+    except ValueError:
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
+    return symbol, timeframe, price
 
 
 def timeframe_keyboard(symbol: str, current: str, quick: bool) -> InlineKeyboardMarkup:
@@ -103,14 +127,18 @@ def timeframe_keyboard(symbol: str, current: str, quick: bool) -> InlineKeyboard
     return InlineKeyboardMarkup([buttons[:5], buttons[5:], [refresh]])
 
 
-def format_result(result: SignalResult, quick: bool) -> str:
+def format_result(result: SignalResult, quick: bool, matched_at: str | None = None) -> str:
     emoji = {"BUY": "🟢", "SELL": "🔴", "WAIT": "🟡"}[result.signal]
     d = result.details
     text = (
         f"{emoji} *{result.symbol}*  `{fmt_price(result.price)}` ({result.change_pct:+.2f}%)\n"
         f"*CRT signal: {result.signal}* · {result.timeframe}\n"
-        f"_Data: {result.as_of}_\n\n"
+        f"_Data: {result.as_of}_\n"
     )
+    if matched_at:
+        decimals = 5 if abs(result.price) < 10 else 2
+        text += f"_Matched to your price ({result.offset:+.{decimals}f}), set {matched_at}_\n"
+    text += "\n"
     if result.signal == "WAIT":
         text += (
             "No live setup. Watch this range:\n"
@@ -136,6 +164,7 @@ async def _run_analysis(
     symbol: str,
     timeframe: str,
     quick: bool = False,
+    price: float | str | None = None,
 ) -> None:
     """Reply with an analysis, or update the message in place after a button tap."""
     query = update.callback_query
@@ -143,8 +172,15 @@ async def _run_analysis(
     chat_id = update.effective_chat.id
     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 
+    # Price matches are remembered per user and symbol until the bot restarts.
+    matches = context.user_data.setdefault("matches", {})
+    if price == "reset":
+        matches.pop(symbol, None)
+        price = None
+    offset, matched_at = matches.get(symbol, (0.0, None))
+
     try:
-        result = analyze(symbol, timeframe, include_chart=not quick)
+        result = analyze(symbol, timeframe, include_chart=not quick, my_price=price, offset=offset)
     except ValueError as e:
         await message.reply_text(f"❌ {e}")
         return
@@ -157,7 +193,11 @@ async def _run_analysis(
         )
         return
 
-    text = format_result(result, quick)
+    if price is not None:
+        matched_at = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")
+        matches[result.symbol] = (result.offset, matched_at)
+
+    text = format_result(result, quick, matched_at)
     keyboard = timeframe_keyboard(result.symbol, timeframe, quick)
     options = {"parse_mode": ParseMode.MARKDOWN, "reply_markup": keyboard}
     photo = None
@@ -184,12 +224,13 @@ async def _command(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str
     request = parse_request(context.args or [])
     if not request:
         await update.message.reply_text(
-            f"Usage: `/{name} SYMBOL [TIMEFRAME]`\nExample: `/{name} BTC-USD H1`\n"
+            f"Usage: `/{name} SYMBOL [TIMEFRAME] [YOUR PRICE]`\nExample: `/{name} XAUUSD M15 3524.10`\n"
             f"Timeframes: {', '.join(TIMEFRAMES)}",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
-    await _run_analysis(update, context, *request, quick=quick)
+    symbol, timeframe, price = request
+    await _run_analysis(update, context, symbol, timeframe, quick=quick, price=price)
 
 
 async def analyze_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -219,11 +260,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     request = parse_request(text.split())
     if not request or len(request[0]) > 20:
         await update.message.reply_text(
-            "Send a ticker symbol, with an optional timeframe (e.g. `AAPL`, `BTC-USD H1`), or use /help.",
+            "Send a ticker symbol, with an optional timeframe and your price (e.g. `AAPL`, `XAUUSD M15 3524.10`), or use /help.",
             parse_mode=ParseMode.MARKDOWN,
         )
         return
-    await _run_analysis(update, context, *request)
+    symbol, timeframe, price = request
+    await _run_analysis(update, context, symbol, timeframe, price=price)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
