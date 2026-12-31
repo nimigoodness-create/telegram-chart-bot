@@ -131,6 +131,7 @@ class SignalResult:
     change_pct: float
     details: dict
     as_of: str
+    offset: float = 0.0  # added to the feed's prices to match the user's broker
     chart_bytes: Optional[bytes] = None
 
 
@@ -270,13 +271,31 @@ def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str, detai
     return buf.getvalue()
 
 
+# A typed price further than this from the feed is a typo or the wrong symbol.
+MAX_PRICE_GAP = 0.02
+
+
 def analyze(
     symbol: str,
     timeframe: str = DEFAULT_TIMEFRAME,
     include_chart: bool = True,
+    my_price: Optional[float] = None,
+    offset: float = 0.0,
 ) -> SignalResult:
+    """Pass my_price to line prices up with the user's chart, or a saved offset."""
     symbol = symbol.upper().strip().lstrip("$")
     df = fetch_data(symbol, timeframe)
+    if my_price is not None:
+        latest = float(df["Close"].iloc[-1])
+        if abs(my_price - latest) > latest * MAX_PRICE_GAP:
+            raise ValueError(
+                f"{fmt_price(my_price)} is too far from the latest {symbol} price "
+                f"({fmt_price(latest)}). Check the number and symbol."
+            )
+        offset = my_price - latest
+    if offset:
+        # Every candle moves by the same amount, so the setup itself is unchanged.
+        df[["Open", "High", "Low", "Close"]] += offset
     closed = closed_count(df, timeframe)
     if closed < 2:
         raise ValueError(f"Not enough candles for {symbol} on {timeframe}.")
@@ -316,5 +335,6 @@ def analyze(
         change_pct=(price - prev_close) / prev_close * 100,
         details=details,
         as_of=as_of,
+        offset=offset,
         chart_bytes=chart_bytes,
     )
