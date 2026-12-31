@@ -21,7 +21,7 @@ from telegram.ext import (
     filters,
 )
 
-from analysis import DEFAULT_TIMEFRAME, TIMEFRAMES, SignalResult, analyze
+from analysis import DEFAULT_TIMEFRAME, TIMEFRAMES, SignalResult, analyze, fmt_price
 
 load_dotenv()
 
@@ -38,14 +38,14 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 HELP_TEXT = """
 📈 *Market Chart Analyzer Bot*
 
-I analyze stocks, crypto, forex and indices using technical indicators (RSI, MACD, Moving Averages, Bollinger Bands) and give *BUY / SELL / HOLD* signals.
+I analyze stocks, crypto, forex, gold and indices with *Candle Range Theory (CRT)* and give *BUY / SELL / WAIT* signals with stop loss and take profit.
 
 *Commands:*
 /start — Welcome message
 /help — Show this help
 /analyze <symbol> [timeframe] — Full analysis + chart
 /signal <symbol> [timeframe] — Quick signal only
-/chart <symbol> [timeframe] — Chart with indicators
+/chart <symbol> [timeframe] — Chart with CRT levels
 
 *Timeframes:* M1, M5, M15, M30, H1, H4, D1 (default), W1, MN
 You can also tap the buttons under a chart to switch.
@@ -55,11 +55,12 @@ You can also tap the buttons under a chart to switch.
 `/analyze BTC-USD H1`
 `/analyze ETH-USD M15`
 `/analyze TSLA`
-`/analyze EURUSD=X`
+`/analyze XAUUSD M15`
+`/analyze EURUSD`
 `/analyze ^GSPC`  (S&P 500)
 
 *Tips:*
-• Use Yahoo Finance symbols (BTC-USD, AAPL, etc.)
+• Gold is `XAUUSD`; its prices differ a little from MT5
 • You can also just send a symbol as a message, e.g. `AAPL` or `btc-usd h4`
 • Signals are educational only — not financial advice
 """
@@ -100,28 +101,29 @@ def timeframe_keyboard(symbol: str, current: str, quick: bool) -> InlineKeyboard
 
 
 def format_result(result: SignalResult, quick: bool) -> str:
-    emoji = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "NEUTRAL": "⚪"}.get(result.signal, "⚪")
-    header = f"{emoji} *{result.symbol}*  `${result.price:,.4f}` ({result.change_pct:+.2f}%)\n"
-
-    if quick:
-        return (
-            header
-            + f"Signal: *{result.signal}* · Confidence: *{result.confidence:.0f}%*\n"
-            f"_Timeframe: {result.timeframe}_"
-        )
-
-    reasons = "\n".join(f"• {r}" for r in result.details.get("reasons", []))
-    return (
-        header
-        + f"*Signal: {result.signal}*  (confidence {result.confidence:.0f}%)\n"
-        f"_Timeframe: {result.timeframe}_\n\n"
-        f"*Key factors:*\n{reasons}\n\n"
-        f"RSI: `{result.details.get('rsi')}`  |  "
-        f"MACD: `{result.details.get('macd')}`\n"
-        f"SMA20: `{result.details.get('sma20')}`  |  "
-        f"SMA50: `{result.details.get('sma50')}`\n\n"
-        f"_⚠️ Educational only — not financial advice._"
+    emoji = {"BUY": "🟢", "SELL": "🔴", "WAIT": "🟡"}[result.signal]
+    d = result.details
+    text = (
+        f"{emoji} *{result.symbol}*  `{fmt_price(result.price)}` ({result.change_pct:+.2f}%)\n"
+        f"*CRT signal: {result.signal}* · {result.timeframe}\n\n"
     )
+    if result.signal == "WAIT":
+        text += (
+            "No live setup. Watch this range:\n"
+            f"High `{fmt_price(d['range_high'])}` — sweep and close back inside = SELL\n"
+            f"Low `{fmt_price(d['range_low'])}` — sweep and close back inside = BUY"
+        )
+    else:
+        swept = "low" if result.signal == "BUY" else "high"
+        text += (
+            f"The range {swept} was swept and the candle closed back inside.\n"
+            f"Stop loss: `{fmt_price(d['stop'])}`\n"
+            f"TP1 (mid range): `{fmt_price(d['tp1'])}`{' — already reached' if d['tp1_reached'] else ''}\n"
+            f"TP2: `{fmt_price(d['tp2'])}`"
+        )
+    if not quick:
+        text += "\n\n_⚠️ Educational only — not financial advice._"
+    return text
 
 
 async def _run_analysis(
@@ -160,7 +162,7 @@ async def _run_analysis(
 
     try:
         if query and photo and message.photo:
-            media = InputMediaPhoto(photo, caption=text, parse_mode=ParseMode.MARKDOWN)
+            media = InputMediaPhoto(result.chart_bytes, caption=text, parse_mode=ParseMode.MARKDOWN)
             await query.edit_message_media(media=media, reply_markup=keyboard)
         elif query and not photo and message.text:
             await query.edit_message_text(text, **options)

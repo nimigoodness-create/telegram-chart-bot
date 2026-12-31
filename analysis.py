@@ -1,5 +1,5 @@
 """
-Market chart analysis and signal generation.
+Candle Range Theory (CRT) signals and MT5-style charts.
 """
 
 from __future__ import annotations
@@ -19,23 +19,10 @@ import yfinance as yf
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class SignalResult:
-    symbol: str
-    timeframe: str
-    signal: str
-    confidence: float
-    price: float
-    change_pct: float
-    summary: str
-    details: dict
-    chart_bytes: Optional[bytes] = None
-
-
 # MT5 timeframe name -> (history to download, Yahoo interval).
 # Yahoo has no 4-hour candles that fit MT5, so H4 is built from 1-hour ones.
 TIMEFRAMES = {
-    "M1": ("5d", "1m"),
+    "M1": ("7d", "1m"),
     "M5": ("1mo", "5m"),
     "M15": ("1mo", "15m"),
     "M30": ("1mo", "30m"),
@@ -48,6 +35,24 @@ TIMEFRAMES = {
 DEFAULT_TIMEFRAME = "D1"
 
 
+# Names as MT5 shows them -> Yahoo names. Gold and silver use futures
+# prices, which sit a little away from the spot price in MT5.
+METALS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F"}
+CURRENCIES = {"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD"}
+CRYPTO = {"BTC", "ETH", "SOL", "XRP", "BNB", "DOGE"}
+
+
+def yahoo_symbol(symbol: str) -> str:
+    if symbol in METALS:
+        return METALS[symbol]
+    base, quote = symbol[:-3], symbol[-3:]
+    if base in CRYPTO and quote == "USD":
+        return f"{base}-USD"
+    if base in CURRENCIES and quote in CURRENCIES:
+        return f"{symbol}=X"
+    return symbol
+
+
 def to_h4(df: pd.DataFrame) -> pd.DataFrame:
     how = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
     return df.resample("4h").agg(how).dropna()
@@ -55,7 +60,7 @@ def to_h4(df: pd.DataFrame) -> pd.DataFrame:
 
 def fetch_data(symbol: str, timeframe: str = DEFAULT_TIMEFRAME) -> pd.DataFrame:
     period, interval = TIMEFRAMES[timeframe]
-    ticker = yf.Ticker(symbol)
+    ticker = yf.Ticker(yahoo_symbol(symbol))
     df = ticker.history(period=period, interval=interval, auto_adjust=True)
     if df.empty:
         raise ValueError(f"No data found for {symbol}. Check the symbol (e.g. AAPL, BTC-USD, EURUSD=X).")
@@ -63,146 +68,76 @@ def fetch_data(symbol: str, timeframe: str = DEFAULT_TIMEFRAME) -> pd.DataFrame:
     return to_h4(df) if timeframe == "H4" else df
 
 
-def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    close = df["Close"]
-
-    df["SMA_20"] = close.rolling(20).mean()
-    df["SMA_50"] = close.rolling(50).mean()
-    df["EMA_12"] = close.ewm(span=12, adjust=False).mean()
-    df["EMA_26"] = close.ewm(span=26, adjust=False).mean()
-
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.rolling(14).mean()
-    avg_loss = loss.rolling(14).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    df["RSI"] = 100 - (100 / (1 + rs))
-
-    df["MACD"] = df["EMA_12"] - df["EMA_26"]
-    df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
-    df["MACD_Hist"] = df["MACD"] - df["MACD_Signal"]
-
-    df["BB_Mid"] = close.rolling(20).mean()
-    bb_std = close.rolling(20).std()
-    df["BB_Upper"] = df["BB_Mid"] + 2 * bb_std
-    df["BB_Lower"] = df["BB_Mid"] - 2 * bb_std
-
-    high_low = df["High"] - df["Low"]
-    high_close = (df["High"] - close.shift()).abs()
-    low_close = (df["Low"] - close.shift()).abs()
-    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    df["ATR"] = tr.rolling(14).mean()
-
-    if "Volume" in df.columns:
-        df["Vol_SMA"] = df["Volume"].rolling(20).mean()
-
-    return df
+@dataclass
+class SignalResult:
+    symbol: str
+    timeframe: str
+    signal: str  # BUY, SELL or WAIT
+    price: float
+    change_pct: float
+    details: dict
+    chart_bytes: Optional[bytes] = None
 
 
-def generate_signal(df: pd.DataFrame) -> tuple[str, float, dict]:
-    if len(df) < 50:
-        return "NEUTRAL", 0.0, {"error": "Not enough data for reliable analysis"}
+CANDLE_LENGTH = {
+    "M1": pd.DateOffset(minutes=1),
+    "M5": pd.DateOffset(minutes=5),
+    "M15": pd.DateOffset(minutes=15),
+    "M30": pd.DateOffset(minutes=30),
+    "H1": pd.DateOffset(hours=1),
+    "H4": pd.DateOffset(hours=4),
+    "D1": pd.DateOffset(days=1),
+    "W1": pd.DateOffset(weeks=1),
+    "MN": pd.DateOffset(months=1),
+}
+# How many closed candles back a sweep still counts as a fresh setup.
+SETUP_MAX_AGE = 3
 
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
 
-    score = 0.0
-    reasons = []
+def closed_count(df: pd.DataFrame, timeframe: str, now: Optional[pd.Timestamp] = None) -> int:
+    """Number of finished candles. Only the newest one can still be forming."""
+    now = now or pd.Timestamp.now(tz=df.index.tz)
+    forming = df.index[-1] + CANDLE_LENGTH[timeframe] > now
+    return len(df) - int(forming)
 
-    rsi = last["RSI"]
-    if pd.notna(rsi):
-        if rsi < 30:
-            score += 2.0
-            reasons.append(f"RSI oversold ({rsi:.1f})")
-        elif rsi < 40:
-            score += 1.0
-            reasons.append(f"RSI low ({rsi:.1f})")
-        elif rsi > 70:
-            score -= 2.0
-            reasons.append(f"RSI overbought ({rsi:.1f})")
-        elif rsi > 60:
-            score -= 1.0
-            reasons.append(f"RSI high ({rsi:.1f})")
+
+def find_crt(df: pd.DataFrame, closed: int) -> Optional[dict]:
+    """Find the newest live Candle Range Theory setup.
+
+    Candle 1 sets a range. Candle 2 takes out one side of it and closes back
+    inside. That is a BUY after a sweep of the low and a SELL after a sweep of
+    the high. The stop is the sweep wick, TP1 the middle of the range and TP2
+    the other side. A setup is dropped once price reaches the stop or TP2.
+    """
+    for i in range(closed - 1, max(closed - 1 - SETUP_MAX_AGE, 0), -1):
+        c1, c2 = df.iloc[i - 1], df.iloc[i]
+        high, low = float(c1["High"]), float(c1["Low"])
+        swept_high, swept_low = c2["High"] > high, c2["Low"] < low
+        if swept_high == swept_low or not low < c2["Close"] < high:
+            continue
+
+        side = "BUY" if swept_low else "SELL"
+        stop = float(c2["Low"] if swept_low else c2["High"])
+        target = high if swept_low else low
+        after = df.iloc[i + 1:]
+        if side == "BUY":
+            finished = (after["Low"] <= stop).any() or (after["High"] >= target).any()
         else:
-            reasons.append(f"RSI neutral ({rsi:.1f})")
+            finished = (after["High"] >= stop).any() or (after["Low"] <= target).any()
+        if finished:
+            continue
 
-    if pd.notna(last["MACD"]) and pd.notna(last["MACD_Signal"]):
-        if last["MACD"] > last["MACD_Signal"] and prev["MACD"] <= prev["MACD_Signal"]:
-            score += 2.5
-            reasons.append("MACD bullish crossover")
-        elif last["MACD"] < last["MACD_Signal"] and prev["MACD"] >= prev["MACD_Signal"]:
-            score -= 2.5
-            reasons.append("MACD bearish crossover")
-        elif last["MACD_Hist"] > 0 and last["MACD_Hist"] > prev["MACD_Hist"]:
-            score += 1.0
-            reasons.append("MACD histogram rising (bullish)")
-        elif last["MACD_Hist"] < 0 and last["MACD_Hist"] < prev["MACD_Hist"]:
-            score -= 1.0
-            reasons.append("MACD histogram falling (bearish)")
+        mid = (high + low) / 2
+        reached_mid = (after["High"] >= mid).any() if side == "BUY" else (after["Low"] <= mid).any()
+        return {
+            "side": side, "range_index": i - 1, "range_high": high, "range_low": low,
+            "stop": stop, "tp1": mid, "tp2": target, "tp1_reached": bool(reached_mid),
+        }
+    return None
 
-    if pd.notna(last["SMA_20"]) and pd.notna(last["SMA_50"]):
-        if last["Close"] > last["SMA_20"] > last["SMA_50"]:
-            score += 1.5
-            reasons.append("Price above SMA20 > SMA50 (uptrend)")
-        elif last["Close"] < last["SMA_20"] < last["SMA_50"]:
-            score -= 1.5
-            reasons.append("Price below SMA20 < SMA50 (downtrend)")
-        elif last["SMA_20"] > last["SMA_50"]:
-            score += 0.5
-            reasons.append("SMA20 above SMA50")
-        else:
-            score -= 0.5
-            reasons.append("SMA20 below SMA50")
 
-    if pd.notna(last["BB_Lower"]) and pd.notna(last["BB_Upper"]):
-        if last["Close"] <= last["BB_Lower"]:
-            score += 1.5
-            reasons.append("Price at/below lower Bollinger Band")
-        elif last["Close"] >= last["BB_Upper"]:
-            score -= 1.5
-            reasons.append("Price at/above upper Bollinger Band")
-
-    if "Volume" in df.columns and "Vol_SMA" in df.columns:
-        if pd.notna(last["Vol_SMA"]) and last["Vol_SMA"] > 0:
-            vol_ratio = last["Volume"] / last["Vol_SMA"]
-            if vol_ratio > 1.5 and score > 0:
-                score += 0.5
-                reasons.append(f"High volume confirmation ({vol_ratio:.1f}x avg)")
-            elif vol_ratio > 1.5 and score < 0:
-                score -= 0.5
-                reasons.append(f"High volume on sell side ({vol_ratio:.1f}x avg)")
-
-    abs_score = abs(score)
-    confidence = min(95.0, 40.0 + abs_score * 12.0)
-
-    if score >= 3.0:
-        signal = "BUY"
-    elif score <= -3.0:
-        signal = "SELL"
-    elif score >= 1.5:
-        signal = "BUY"
-        confidence = max(50.0, confidence - 10)
-    elif score <= -1.5:
-        signal = "SELL"
-        confidence = max(50.0, confidence - 10)
-    else:
-        signal = "HOLD"
-        confidence = max(30.0, 60.0 - abs_score * 5)
-
-    details = {
-        "score": round(score, 2),
-        "rsi": round(float(rsi), 2) if pd.notna(rsi) else None,
-        "macd": round(float(last["MACD"]), 4) if pd.notna(last["MACD"]) else None,
-        "macd_signal": round(float(last["MACD_Signal"]), 4) if pd.notna(last["MACD_Signal"]) else None,
-        "sma20": round(float(last["SMA_20"]), 4) if pd.notna(last["SMA_20"]) else None,
-        "sma50": round(float(last["SMA_50"]), 4) if pd.notna(last["SMA_50"]) else None,
-        "bb_upper": round(float(last["BB_Upper"]), 4) if pd.notna(last["BB_Upper"]) else None,
-        "bb_lower": round(float(last["BB_Lower"]), 4) if pd.notna(last["BB_Lower"]) else None,
-        "reasons": reasons,
-    }
-    return signal, confidence, details
+def fmt_price(value: float) -> str:
+    return f"{value:,.5f}" if abs(value) < 10 else f"{value:,.2f}"
 
 
 BG = "#000000"
@@ -212,59 +147,56 @@ UP = "#00c853"
 DOWN = "#ff3d3d"
 
 
-def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str) -> bytes:
-    """Draw an MT5-style candlestick chart with RSI and MACD panes."""
-    df = df.tail(100)
+def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str, details: dict) -> bytes:
+    """Draw MT5-style candles with the CRT range and trade levels."""
+    offset = max(len(df) - 60, 0)
+    df = df.iloc[offset:]
     # Plot by bar number so nights and weekends leave no gaps, as in MT5.
     x = np.arange(len(df))
     colors = np.where(df["Close"] >= df["Open"], UP, DOWN)
 
-    fig, axes = plt.subplots(
-        3, 1, figsize=(10, 9), sharex=True, facecolor=BG,
-        gridspec_kw={"height_ratios": [3.4, 1, 1], "hspace": 0.04},
-    )
-    ax1, ax2, ax3 = axes
-    for ax in axes:
-        ax.set_facecolor(BG)
-        ax.grid(True, color=GRID, linestyle=":", linewidth=0.8)
-        ax.tick_params(colors=FG, labelsize=9, length=0)
-        ax.yaxis.tick_right()
-        for spine in ax.spines.values():
-            spine.set_color(GRID)
+    fig, ax = plt.subplots(figsize=(10, 7), facecolor=BG)
+    ax.set_facecolor(BG)
+    ax.grid(True, color=GRID, linestyle=":", linewidth=0.8)
+    ax.tick_params(colors=FG, labelsize=9, length=0)
+    ax.yaxis.tick_right()
+    for spine in ax.spines.values():
+        spine.set_color(GRID)
+    ax.set_title(f"{symbol}, {timeframe}   CRT: {signal}", loc="left", color=FG, fontsize=13, fontweight="bold")
 
-    ax1.set_title(f"{symbol}, {timeframe}   {signal}", loc="left", color=FG, fontsize=13, fontweight="bold")
-    ax1.vlines(x, df["Low"], df["High"], colors=colors, linewidth=1)
+    ax.vlines(x, df["Low"], df["High"], colors=colors, linewidth=1)
     # A doji has no body height; give it a sliver so it still shows.
     min_body = (df["High"].max() - df["Low"].min()) * 0.003
     body = (df["Close"] - df["Open"]).abs().clip(lower=min_body)
-    ax1.bar(x, body, bottom=df[["Open", "Close"]].min(axis=1), color=colors, width=0.65)
-    ax1.plot(x, df["SMA_20"], label="SMA 20", color="#ffb300", linewidth=1)
-    ax1.plot(x, df["SMA_50"], label="SMA 50", color="#29b6f6", linewidth=1)
-    ax1.plot(x, df["BB_Upper"], label="Bollinger", color="#78909c", linewidth=0.8)
-    ax1.plot(x, df["BB_Lower"], color="#78909c", linewidth=0.8)
-    ax1.legend(loc="upper left", fontsize=8, facecolor=BG, edgecolor=GRID, labelcolor=FG)
+    ax.bar(x, body, bottom=df[["Open", "Close"]].min(axis=1), color=colors, width=0.65)
 
-    # Current price line and tag on the right-hand scale.
-    price = float(df["Close"].iloc[-1])
-    ax1.axhline(price, color="#9e9e9e", linewidth=0.7, zorder=0.8)
-    ax1.annotate(
-        f"{price:,.5f}" if price < 10 else f"{price:,.2f}",
-        xy=(1, price), xycoords=("axes fraction", "data"), xytext=(3, 0),
-        textcoords="offset points", va="center", fontsize=9, color=BG,
-        bbox={"boxstyle": "square,pad=0.2", "fc": colors[-1], "ec": "none"},
-    )
+    start = details["range_index"] - offset
+    end = len(df) + 13  # room for the level labels
+    ax.fill_between([start - 0.5, len(df)], details["range_low"], details["range_high"], color="#29b6f6", alpha=0.10, zorder=0)
+    levels = [("Range high", details["range_high"], "#29b6f6", "-"), ("Range low", details["range_low"], "#29b6f6", "-")]
+    if signal != "WAIT":
+        # TP2 is the opposite side of the range, so label that line as the target.
+        target = 0 if signal == "BUY" else 1
+        levels[target] = ("TP2", details["tp2"], UP, "-")
+        levels += [("TP1", details["tp1"], UP, "--"), ("SL", details["stop"], DOWN, "--")]
+    # Labels sit in empty space right of the candles, pushed apart when levels are close.
+    span = max(df["High"].max(), details.get("stop", 0)) - min(df["Low"].min(), details.get("stop", np.inf))
+    label_y = None
+    for name, value, color, style in sorted(levels, key=lambda level: level[1]):
+        ax.hlines(value, start - 0.5, len(df), colors=color, linestyles=style, linewidth=1)
+        label_y = value if label_y is None else max(value, label_y + span * 0.035)
+        ax.text(len(df) + 0.5, label_y, f"{name} {fmt_price(value)}", va="center", fontsize=8, color=color)
 
-    ax2.plot(x, df["RSI"], color="#29b6f6", linewidth=1)
-    for level in (30, 70):
-        ax2.axhline(level, color="#78909c", linestyle="--", linewidth=0.8)
-    ax2.set_ylim(0, 100)
-    ax2.set_yticks([30, 70])
-    ax2.text(0.008, 0.82, "RSI(14)", transform=ax2.transAxes, color=FG, fontsize=8)
-
-    ax3.bar(x, df["MACD_Hist"].fillna(0), color="#b0bec5", width=0.5)
-    ax3.plot(x, df["MACD"], color="#29b6f6", linewidth=1)
-    ax3.plot(x, df["MACD_Signal"], color=DOWN, linestyle="--", linewidth=1)
-    ax3.text(0.008, 0.82, "MACD(12,26,9)", transform=ax3.transAxes, color=FG, fontsize=8)
+    # "Sweep" goes on the swept side and "C1" on the other, so they never collide.
+    marks = [(start, "C1", signal == "SELL")]
+    if signal != "WAIT":
+        marks.append((start + 1, "Sweep", signal == "BUY"))
+    for bar, label, below in marks:
+        ax.annotate(
+            label, xy=(bar, df["Low"].iloc[bar] if below else df["High"].iloc[bar]),
+            xytext=(0, -14 if below else 8), textcoords="offset points",
+            ha="center", fontsize=8, color=FG, fontweight="bold",
+        )
 
     if timeframe in ("D1", "W1"):
         fmt = "%d %b %y"
@@ -273,8 +205,9 @@ def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str) -> by
     else:
         fmt = "%d %b %H:%M"
     ticks = np.linspace(0, len(df) - 1, min(6, len(df))).astype(int)
-    ax3.set_xticks(ticks, [df.index[i].strftime(fmt) for i in ticks])
-    ax3.set_xlim(-1, len(df) + 1)
+    ax.set_xticks(ticks, [df.index[i].strftime(fmt) for i in ticks])
+    ax.set_xlim(-1, end)
+    ax.margins(y=0.08)
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=120, bbox_inches="tight", facecolor=BG)
@@ -287,40 +220,41 @@ def analyze(
     timeframe: str = DEFAULT_TIMEFRAME,
     include_chart: bool = True,
 ) -> SignalResult:
-    symbol = symbol.upper().strip()
+    symbol = symbol.upper().strip().lstrip("$")
     df = fetch_data(symbol, timeframe)
-    df = add_indicators(df)
+    closed = closed_count(df, timeframe)
+    if closed < 2:
+        raise ValueError(f"Not enough candles for {symbol} on {timeframe}.")
 
-    signal, confidence, details = generate_signal(df)
+    setup = find_crt(df, closed)
+    if setup:
+        signal, details = setup["side"], setup
+    else:
+        # Nothing to trade yet: report the range to watch.
+        last = df.iloc[closed - 1]
+        signal = "WAIT"
+        details = {
+            "range_index": closed - 1,
+            "range_high": float(last["High"]),
+            "range_low": float(last["Low"]),
+        }
 
-    last = df.iloc[-1]
-    prev_close = df.iloc[-2]["Close"] if len(df) > 1 else last["Close"]
-    price = float(last["Close"])
-    change_pct = ((price - float(prev_close)) / float(prev_close)) * 100
-
-    reasons_text = "\n".join(f"• {r}" for r in details.get("reasons", []))
-    summary = (
-        f"**{symbol}** @ ${price:,.4f} ({change_pct:+.2f}%)\n"
-        f"Signal: **{signal}** (confidence {confidence:.0f}%)\n\n"
-        f"{reasons_text}"
-    )
+    price = float(df["Close"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2])
 
     chart_bytes = None
     if include_chart:
         try:
-            chart_bytes = plot_chart(df, symbol, signal, timeframe)
+            chart_bytes = plot_chart(df, symbol, signal, timeframe, details)
         except Exception:
             logger.exception("Chart failed for %s %s", symbol, timeframe)
-            chart_bytes = None
 
     return SignalResult(
         symbol=symbol,
         timeframe=timeframe,
         signal=signal,
-        confidence=confidence,
         price=price,
-        change_pct=change_pct,
-        summary=summary,
+        change_pct=(price - prev_close) / prev_close * 100,
         details=details,
         chart_bytes=chart_bytes,
     )
