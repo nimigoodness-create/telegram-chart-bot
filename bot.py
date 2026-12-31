@@ -60,7 +60,8 @@ You can also tap the buttons under a chart to switch.
 `/analyze ^GSPC`  (S&P 500)
 
 *Tips:*
-• Gold is `XAUUSD`; its prices differ a little from MT5
+• Every request downloads new data; tap 🔄 Refresh to update a reply
+• Gold is `XAUUSD`; prices can differ a little from your broker
 • You can also just send a symbol as a message, e.g. `AAPL` or `btc-usd h4`
 • Signals are educational only — not financial advice
 """
@@ -97,7 +98,9 @@ def timeframe_keyboard(symbol: str, current: str, quick: bool) -> InlineKeyboard
         )
         for tf in TIMEFRAMES
     ]
-    return InlineKeyboardMarkup([buttons[:5], buttons[5:]])
+    # Same request as the current timeframe, so it redraws from fresh data.
+    refresh = InlineKeyboardButton("🔄 Refresh", callback_data=f"{kind}|{current}|{symbol}")
+    return InlineKeyboardMarkup([buttons[:5], buttons[5:], [refresh]])
 
 
 def format_result(result: SignalResult, quick: bool) -> str:
@@ -105,7 +108,8 @@ def format_result(result: SignalResult, quick: bool) -> str:
     d = result.details
     text = (
         f"{emoji} *{result.symbol}*  `{fmt_price(result.price)}` ({result.change_pct:+.2f}%)\n"
-        f"*CRT signal: {result.signal}* · {result.timeframe}\n\n"
+        f"*CRT signal: {result.signal}* · {result.timeframe}\n"
+        f"_Data: {result.as_of}_\n\n"
     )
     if result.signal == "WAIT":
         text += (
