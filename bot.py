@@ -23,7 +23,14 @@ from telegram.ext import (
     filters,
 )
 
-from analysis import DEFAULT_TIMEFRAME, TIMEFRAMES, SignalResult, analyze, fmt_price
+from analysis import (
+    DEFAULT_TIMEFRAME,
+    STRATEGIES,
+    TIMEFRAMES,
+    SignalResult,
+    analyze,
+    fmt_price,
+)
 
 load_dotenv()
 
@@ -40,14 +47,14 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 HELP_TEXT = """
 📈 *Market Chart Analyzer Bot*
 
-I analyze stocks, crypto, forex, gold and indices with *Candle Range Theory (CRT)* and give *BUY / SELL / WAIT* signals with stop loss and take profit.
+I analyze stocks, crypto, forex, gold and indices with three strategies and give *BUY / SELL / WAIT* signals with stop loss and take profit.
 
 *Commands:*
 /start — Welcome message
 /help — Show this help
 /analyze <symbol> [timeframe] — Full analysis + chart
 /signal <symbol> [timeframe] — Quick signal only
-/chart <symbol> [timeframe] — Chart with CRT levels
+/chart <symbol> [timeframe] — Chart with levels
 
 *Timeframes:* M1, M5, M15, M30, H1, H4, D1 (default), W1, MN
 You can also tap the buttons under a chart to switch.
@@ -60,6 +67,11 @@ You can also tap the buttons under a chart to switch.
 `/analyze XAUUSD M15`
 `/analyze EURUSD`
 `/analyze ^GSPC`  (S&P 500)
+
+*Strategy tabs under each reply:*
+• CRT: a candle sweeps the previous range and closes back inside
+• SLP: market structure, liquidity and the order block (point of interest)
+• ICT: liquidity sweep, structure shift and fair value gap
 
 *Match your MT5 chart:*
 Add the price you see right now, e.g. `XAUUSD M15 3524.10`
@@ -113,18 +125,46 @@ def parse_request(words: list[str]) -> tuple[str, str, float | str | None] | Non
     return symbol, timeframe, price
 
 
-def timeframe_keyboard(symbol: str, current: str, quick: bool) -> InlineKeyboardMarkup:
+def chart_keyboard(symbol: str, current: str, quick: bool, strategy: str) -> InlineKeyboardMarkup:
     kind = "s" if quick else "c"
-    buttons = [
-        InlineKeyboardButton(
-            f"• {tf} •" if tf == current else tf,
-            callback_data=f"{kind}|{tf}|{symbol}",
+
+    def button(label: str, timeframe: str, name: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(label, callback_data=f"{kind}|{timeframe}|{name}|{symbol}")
+
+    tabs = [button(f"• {name} •" if name == strategy else name, current, name) for name in STRATEGIES]
+    buttons = [button(f"• {tf} •" if tf == current else tf, tf, strategy) for tf in TIMEFRAMES]
+    # Same request as the one shown, so it redraws from fresh data.
+    refresh = button("🔄 Refresh", current, strategy)
+    return InlineKeyboardMarkup([tabs, buttons[:5], buttons[5:], [refresh]])
+
+
+def describe_zone(result: SignalResult) -> str:
+    """The body of an SLP or ICT reply."""
+    d, buy = result.details, result.signal == "BUY"
+    low, high = d["zone"]
+    zone = f"`{fmt_price(low)}` – `{fmt_price(high)}`"
+    if result.strategy == "SLP":
+        why = f"Structure is {'bullish' if buy else 'bearish'}: price broke `{fmt_price(d['broken'])}`."
+        if d["swept"] is not None:
+            why += f" Liquidity at `{fmt_price(d['swept'])}` was swept first."
+    else:
+        why = (
+            f"Liquidity at `{fmt_price(d['swept'])}` was swept, then structure shifted "
+            f"past `{fmt_price(d['broken'])}`."
         )
-        for tf in TIMEFRAMES
-    ]
-    # Same request as the current timeframe, so it redraws from fresh data.
-    refresh = InlineKeyboardButton("🔄 Refresh", callback_data=f"{kind}|{current}|{symbol}")
-    return InlineKeyboardMarkup([buttons[:5], buttons[5:], [refresh]])
+    state = {
+        "pending": f"⏳ Pending: wait for price to come back {'down' if buy else 'up'} to the zone.",
+        "in zone": "🎯 Price is in the entry zone now.",
+        "through zone": "⚠️ Price has pushed through the zone toward the stop. Wait, don't enter yet.",
+        "left zone": "⚠️ Entry already triggered and price left the zone. Don't chase it.",
+    }[d["status"]]
+    return (
+        f"{why}\n{state}\n"
+        f"{d['zone_name']} (entry): {zone}\n"
+        f"Stop loss: `{fmt_price(d['stop'])}`\n"
+        f"TP1: `{fmt_price(d['tp1'])}`{' — already reached' if d['tp1_reached'] else ''}\n"
+        f"TP2: `{fmt_price(d['tp2'])}`"
+    )
 
 
 def format_result(result: SignalResult, quick: bool, matched_at: str | None = None) -> str:
@@ -132,19 +172,27 @@ def format_result(result: SignalResult, quick: bool, matched_at: str | None = No
     d = result.details
     text = (
         f"{emoji} *{result.symbol}*  `{fmt_price(result.price)}` ({result.change_pct:+.2f}%)\n"
-        f"*CRT signal: {result.signal}* · {result.timeframe}\n"
+        f"*{result.strategy} signal: {result.signal}* · {result.timeframe}\n"
         f"_Data: {result.as_of}_\n"
     )
     if matched_at:
         decimals = 5 if abs(result.price) < 10 else 2
         text += f"_Matched to your price ({result.offset:+.{decimals}f}), set {matched_at}_\n"
     text += "\n"
-    if result.signal == "WAIT":
+    if result.signal == "WAIT" and result.strategy != "CRT":
+        text += (
+            f"No live {result.strategy} setup. Watch this liquidity:\n"
+            f"Above `{fmt_price(d['range_high'])}`\n"
+            f"Below `{fmt_price(d['range_low'])}`"
+        )
+    elif result.signal == "WAIT":
         text += (
             "No live setup. Watch this range:\n"
             f"High `{fmt_price(d['range_high'])}` — sweep and close back inside = SELL\n"
             f"Low `{fmt_price(d['range_low'])}` — sweep and close back inside = BUY"
         )
+    elif result.strategy != "CRT":
+        text += describe_zone(result)
     else:
         swept = "low" if result.signal == "BUY" else "high"
         text += (
@@ -165,6 +213,7 @@ async def _run_analysis(
     timeframe: str,
     quick: bool = False,
     price: float | str | None = None,
+    strategy: str = "CRT",
 ) -> None:
     """Reply with an analysis, or update the message in place after a button tap."""
     query = update.callback_query
@@ -180,7 +229,9 @@ async def _run_analysis(
     offset, matched_at = matches.get(symbol, (0.0, None))
 
     try:
-        result = analyze(symbol, timeframe, include_chart=not quick, my_price=price, offset=offset)
+        result = analyze(
+            symbol, timeframe, include_chart=not quick, my_price=price, offset=offset, strategy=strategy
+        )
     except ValueError as e:
         await message.reply_text(f"❌ {e}")
         return
@@ -198,7 +249,7 @@ async def _run_analysis(
         matches[result.symbol] = (result.offset, matched_at)
 
     text = format_result(result, quick, matched_at)
-    keyboard = timeframe_keyboard(result.symbol, timeframe, quick)
+    keyboard = chart_keyboard(result.symbol, timeframe, quick, strategy)
     options = {"parse_mode": ParseMode.MARKDOWN, "reply_markup": keyboard}
     photo = None
     if result.chart_bytes:
@@ -248,9 +299,11 @@ async def chart_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def timeframe_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    kind, timeframe, symbol = query.data.split("|", 2)
-    if timeframe in TIMEFRAMES:
-        await _run_analysis(update, context, symbol, timeframe, quick=kind == "s")
+    kind, timeframe, *rest = query.data.split("|")
+    # Buttons sent before the strategy tabs existed carry no strategy.
+    strategy, symbol = rest if len(rest) == 2 else ("CRT", rest[0])
+    if timeframe in TIMEFRAMES and strategy in STRATEGIES:
+        await _run_analysis(update, context, symbol, timeframe, quick=kind == "s", strategy=strategy)
 
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

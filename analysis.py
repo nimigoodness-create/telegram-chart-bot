@@ -1,5 +1,5 @@
 """
-Candle Range Theory (CRT) signals and MT5-style charts.
+Market data, CRT signals and MT5-style charts.
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+from strategies import find_ict, find_slp, liquidity
+
 logger = logging.getLogger(__name__)
 
 
@@ -37,6 +39,7 @@ TIMEFRAMES = {
     "MN": ("10y", "1mo"),
 }
 DEFAULT_TIMEFRAME = "D1"
+STRATEGIES = ("CRT", "SLP", "ICT")
 
 
 # Names as MT5 shows them -> Yahoo names. Gold and silver use futures
@@ -114,6 +117,8 @@ def fetch_data(symbol: str, timeframe: str = DEFAULT_TIMEFRAME) -> pd.DataFrame:
     if df.empty:
         raise ValueError(f"No data found for {symbol}. Check the symbol (e.g. AAPL, BTC-USD, EURUSD=X).")
     df = df.dropna()
+    # Yahoo sometimes sends a placeholder candle of zeros.
+    df = df[(df[["Open", "High", "Low", "Close"]] > 0).all(axis=1)]
     df = to_h4(df) if timeframe == "H4" else df
     if symbol in METALS:
         df.attrs["source"] = "delayed futures, may not match your chart"
@@ -131,6 +136,7 @@ class SignalResult:
     change_pct: float
     details: dict
     as_of: str
+    strategy: str = "CRT"
     offset: float = 0.0  # added to the feed's prices to match the user's broker
     chart_bytes: Optional[bytes] = None
 
@@ -203,8 +209,52 @@ UP = "#00c853"
 DOWN = "#ff3d3d"
 
 
-def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str, details: dict) -> bytes:
-    """Draw MT5-style candles with the CRT range and trade levels."""
+BLUE = "#29b6f6"
+
+
+def crt_drawing(signal: str, details: dict):
+    """The candle 1 range, its target and stop, as (zone, levels, marks)."""
+    start = details["range_index"]
+    low, high = details["range_low"], details["range_high"]
+    levels = [("Range high", high, BLUE, "-", start), ("Range low", low, BLUE, "-", start)]
+    if signal != "WAIT":
+        # TP2 is the opposite side of the range, so label that line as the target.
+        target = 0 if signal == "BUY" else 1
+        levels[target] = ("TP2", details["tp2"], UP, "-", start)
+        levels += [("TP1", details["tp1"], UP, "--", start), ("SL", details["stop"], DOWN, "--", start)]
+    # "Sweep" goes on the swept side and "C1" on the other, so they never collide.
+    marks = [(start, "C1", signal == "SELL")]
+    if signal != "WAIT":
+        marks.append((start + 1, "Sweep", signal == "BUY"))
+    return (low, high, start), levels, marks
+
+
+def zone_drawing(signal: str, details: dict):
+    """An SLP or ICT entry zone and its levels, or the liquidity to watch."""
+    if signal == "WAIT":
+        first = details["range_index"]
+        return None, [
+            ("Liquidity", details["range_high"], BLUE, "--", first),
+            ("Liquidity", details["range_low"], BLUE, "--", first),
+        ], []
+    low, high = details["zone"]
+    first = details["zone_index"]
+    levels = [
+        ("Entry", high if signal == "BUY" else low, BLUE, "-", first),
+        ("SL", details["stop"], DOWN, "--", first),
+        ("TP1", details["tp1"], UP, "--", first),
+        ("TP2", details["tp2"], UP, "-", first),
+    ]
+    marks = [(first, "OB" if details["zone_name"] == "Order block" else "FVG", signal == "BUY")]
+    if details["sweep_index"] is not None:
+        marks.append((details["sweep_index"], "Sweep", signal == "BUY"))
+    return (low, high, first), levels, marks
+
+
+def plot_chart(
+    df: pd.DataFrame, symbol: str, signal: str, timeframe: str, details: dict, strategy: str = "CRT"
+) -> bytes:
+    """Draw MT5-style candles with the strategy's zone and trade levels."""
     offset = max(len(df) - 60, 0)
     df = df.iloc[offset:]
     # Plot by bar number so nights and weekends leave no gaps, as in MT5.
@@ -218,7 +268,7 @@ def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str, detai
     ax.yaxis.tick_right()
     for spine in ax.spines.values():
         spine.set_color(GRID)
-    ax.set_title(f"{symbol}, {timeframe}   CRT: {signal}", loc="left", color=FG, fontsize=13, fontweight="bold")
+    ax.set_title(f"{symbol}, {timeframe}   {strategy}: {signal}", loc="left", color=FG, fontsize=13, fontweight="bold")
 
     ax.vlines(x, df["Low"], df["High"], colors=colors, linewidth=1)
     # A doji has no body height; give it a sliver so it still shows.
@@ -226,28 +276,29 @@ def plot_chart(df: pd.DataFrame, symbol: str, signal: str, timeframe: str, detai
     body = (df["Close"] - df["Open"]).abs().clip(lower=min_body)
     ax.bar(x, body, bottom=df[["Open", "Close"]].min(axis=1), color=colors, width=0.65)
 
-    start = details["range_index"] - offset
     end = len(df) + 13  # room for the level labels
-    ax.fill_between([start - 0.5, len(df)], details["range_low"], details["range_high"], color="#29b6f6", alpha=0.10, zorder=0)
-    levels = [("Range high", details["range_high"], "#29b6f6", "-"), ("Range low", details["range_low"], "#29b6f6", "-")]
-    if signal != "WAIT":
-        # TP2 is the opposite side of the range, so label that line as the target.
-        target = 0 if signal == "BUY" else 1
-        levels[target] = ("TP2", details["tp2"], UP, "-")
-        levels += [("TP1", details["tp1"], UP, "--"), ("SL", details["stop"], DOWN, "--")]
+    if strategy == "CRT":
+        zone, levels, marks = crt_drawing(signal, details)
+    else:
+        zone, levels, marks = zone_drawing(signal, details)
+
+    if zone:
+        low, high, first = zone
+        first = max(first - offset, 0)
+        ax.fill_between([first - 0.5, len(df)], low, high, color="#29b6f6", alpha=0.15, zorder=0)
     # Labels sit in empty space right of the candles, pushed apart when levels are close.
-    span = max(df["High"].max(), details.get("stop", 0)) - min(df["Low"].min(), details.get("stop", np.inf))
+    values = [level[1] for level in levels]
+    span = max(df["High"].max(), *values) - min(df["Low"].min(), *values)
     label_y = None
-    for name, value, color, style in sorted(levels, key=lambda level: level[1]):
-        ax.hlines(value, start - 0.5, len(df), colors=color, linestyles=style, linewidth=1)
+    for name, value, color, style, first in sorted(levels, key=lambda level: level[1]):
+        ax.hlines(value, max(first - offset, 0) - 0.5, len(df), colors=color, linestyles=style, linewidth=1)
         label_y = value if label_y is None else max(value, label_y + span * 0.035)
         ax.text(len(df) + 0.5, label_y, f"{name} {fmt_price(value)}", va="center", fontsize=8, color=color)
 
-    # "Sweep" goes on the swept side and "C1" on the other, so they never collide.
-    marks = [(start, "C1", signal == "SELL")]
-    if signal != "WAIT":
-        marks.append((start + 1, "Sweep", signal == "BUY"))
-    for bar, label, below in marks:
+    for index, label, below in marks:
+        bar = index - offset
+        if bar < 0:
+            continue
         ax.annotate(
             label, xy=(bar, df["Low"].iloc[bar] if below else df["High"].iloc[bar]),
             xytext=(0, -14 if below else 8), textcoords="offset points",
@@ -281,6 +332,7 @@ def analyze(
     include_chart: bool = True,
     my_price: Optional[float] = None,
     offset: float = 0.0,
+    strategy: str = "CRT",
 ) -> SignalResult:
     """Pass my_price to line prices up with the user's chart, or a saved offset."""
     symbol = symbol.upper().strip().lstrip("$")
@@ -300,7 +352,8 @@ def analyze(
     if closed < 2:
         raise ValueError(f"Not enough candles for {symbol} on {timeframe}.")
 
-    setup = find_crt(df, closed)
+    finder = {"CRT": find_crt, "SLP": find_slp, "ICT": find_ict}[strategy]
+    setup = finder(df, closed)
     if setup:
         signal, details = setup["side"], setup
     else:
@@ -312,6 +365,9 @@ def analyze(
             "range_high": float(last["High"]),
             "range_low": float(last["Low"]),
         }
+        if strategy != "CRT":
+            details["range_high"], details["range_low"] = liquidity(df, closed)
+            details["range_index"] = max(len(df) - 40, 0)
 
     # Start time of the newest candle, so old data is visible in the reply.
     fmt = "%d %b %Y" if timeframe in ("D1", "W1", "MN") else "%d %b %H:%M %Z"
@@ -323,7 +379,7 @@ def analyze(
     chart_bytes = None
     if include_chart:
         try:
-            chart_bytes = plot_chart(df, symbol, signal, timeframe, details)
+            chart_bytes = plot_chart(df, symbol, signal, timeframe, details, strategy)
         except Exception:
             logger.exception("Chart failed for %s %s", symbol, timeframe)
 
@@ -336,5 +392,6 @@ def analyze(
         details=details,
         as_of=as_of,
         offset=offset,
+        strategy=strategy,
         chart_bytes=chart_bytes,
     )
